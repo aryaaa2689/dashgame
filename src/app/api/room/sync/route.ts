@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { rooms, roomPlayers } from "@/db/schema";
 import { and, eq } from "drizzle-orm";
-import { roomState, MemoryRoom, MemoryPlayer } from "@/lib/roomStore";
+import { roomState, memorySync, memoryResetRoom } from "@/lib/roomStore";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +17,7 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const [room] = await db.select().from(rooms).where(eq(rooms.code, code)).limit(1);
+    const room = await findDbRoom(code);
     if (!room) return handleMemorySync(code, clientId, b);
 
     if (b.leave) {
@@ -35,10 +35,45 @@ export async function POST(req: NextRequest) {
     if (typeof b.ready === "boolean") patch.ready = b.ready;
     if (typeof b.finishTime === "number") patch.finishTime = b.finishTime;
 
-    await db
+    const updated = await db
       .update(roomPlayers)
       .set(patch)
       .where(and(eq(roomPlayers.roomCode, code), eq(roomPlayers.clientId, clientId)));
+
+    // Self-healing rejoin: if the heartbeat row was pruned (e.g. the tab was
+    // backgrounded and timers throttled), put the player back in the lobby.
+    const touched = (updated as unknown as { rowCount?: number }).rowCount ?? 1;
+    if (touched === 0 && room.status === "lobby") {
+      const existing = await db
+        .select({ clientId: roomPlayers.clientId })
+        .from(roomPlayers)
+        .where(eq(roomPlayers.roomCode, code));
+      if (existing.length < room.maxPlayers) {
+        await db.insert(roomPlayers).values({
+          roomCode: code,
+          clientId,
+          name: String(b.name ?? "Racer").slice(0, 14),
+          color: String(b.color ?? "#ffffff"),
+          hat: String(b.hat ?? "none"),
+          isHost: existing.length === 0,
+        });
+      }
+    }
+
+    if (typeof b.trackId === "string") {
+      await db.update(rooms).set({ trackId: b.trackId }).where(eq(rooms.code, code));
+    }
+
+    if (b.reset) {
+      await db
+        .update(rooms)
+        .set({ status: "lobby", startAt: null })
+        .where(eq(rooms.code, code));
+      await db
+        .update(roomPlayers)
+        .set({ finishTime: null, dist: 0, lane: 0, hop: 0, speed: 0 })
+        .where(eq(roomPlayers.roomCode, code));
+    }
 
     if (b.start && room.status === "lobby") {
       await db
@@ -54,8 +89,19 @@ export async function POST(req: NextRequest) {
   }
 }
 
+async function findDbRoom(code: string) {
+  const [room] = await db!.select().from(rooms).where(eq(rooms.code, code)).limit(1);
+  return room ?? null;
+}
+
+/** DB-less path — must apply the same writes as the SQL path. */
 async function handleMemorySync(code: string, clientId: string, b: Record<string, unknown>) {
-  const state = await roomState(code);
-  if (!state) return NextResponse.json({ error: "Room not found" }, { status: 404 });
+  if (b.reset) memoryResetRoom(code);
+  const state = memorySync(code, clientId, b as Parameters<typeof memorySync>[2]);
+  if (!state) {
+    const fallback = await roomState(code);
+    if (!fallback) return NextResponse.json({ error: "Room not found" }, { status: 404 });
+    return NextResponse.json(fallback);
+  }
   return NextResponse.json(state);
 }

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createRoom, joinRoom, quickMatch, roomState, cleanup } from "@/lib/roomStore";
+import { createRoom, joinRoom, quickMatch, roomState, cleanup, memoryResetRoom } from "@/lib/roomStore";
 
 export const dynamic = "force-dynamic";
 
@@ -31,6 +31,14 @@ export async function POST(req: NextRequest) {
     const room = await createRoom({ isPublic: false, trackId: body.trackId });
     await joinRoom({ ...profile, code: room.code });
     return NextResponse.json(await roomState(room.code));
+  }
+  if (action === "reset") {
+    // Reopen a finished room for a rematch (host only in practice).
+    memoryResetRoom(String(body.code ?? "").toUpperCase());
+    const code = String(body.code ?? "").toUpperCase();
+    const st = await roomState(code);
+    if (!st) return NextResponse.json({ error: "Room not found" }, { status: 404 });
+    return NextResponse.json(st);
   }
   if (action === "join") {
     const code = String(body.code ?? "").toUpperCase().trim();

@@ -68,14 +68,33 @@ every client, which keeps all players deterministically in sync.
 
 | Action | Keyboard | Touch |
 |---|---|---|
-| Steer | `←` `→` / `A` `D` | ◀ ▶ buttons or drag anywhere |
+| Steer | `←` `→` / `A` `D` | analog steering pad (drag anywhere on it) |
 | Jump | `Space` / `W` / `↑` | **JUMP** button |
 | Turbo | `Shift` / `S` / `↓` | ⚡ button |
 
-Touch controls are auto-detected (`pointer: coarse`); desktop shows a minimal key legend with a live
-turbo-readiness indicator instead of on-screen buttons.
+Touch controls are auto-detected (`pointer: coarse` or a viewport under 820 px); desktop shows a minimal
+key legend with a live turbo-readiness indicator instead of on-screen buttons. The HUD respects
+`env(safe-area-inset-*)`, so notches and home indicators never cover the controls.
+
+> Running on a phone: turn the device **sideways** for the widest view — the chase camera pulls back
+> and lifts automatically in portrait so the road ahead stays visible either way.
 
 ---
+
+## 🖥️ Rendering & performance notes
+
+- **One road mesh, correctly banked.** The ribbon is generated from the smoothed track spline with a
+  per-vertex colour band per marking (asphalt, kerbs, centre line, lane lines), so the surface never
+  clips or z-fights.
+- **Smooth curvature.** Segment curvature and slope are box-blurred into a continuous racing line and
+  the road banks into fast corners; cars, camera and props all share the same frame math.
+- **Chase camera on a boom** that samples the circuit behind the car and stays over the tarmac, so
+  nothing ever occludes the view (adaptive: pulled back and raised in portrait).
+- **Quality scaling.** Antialiasing, shadows and `UnrealBloomPass` are skipped on coarse-pointer
+  devices. The engine also samples frame time and first drops the pixel ratio, then disables shadows
+  and post-processing if the device cannot hold ~34 fps. Force the cheap path with `?bloom=0`.
+- **Instanced scenery** (trees, canopy) keeps the draw-call count low, and HUD state is pushed to React
+  at ~20 Hz rather than every animation frame.
 
 ## 🌐 How the multiplayer works (real, not faked)
 
@@ -136,6 +155,75 @@ Health check: `GET /api/health`.
 > comfortably inside Vercel serverless functions and the Supabase pooler.
 
 ---
+
+## 🚀 Where to deploy (and what it costs)
+
+The game is a Next.js app with **two long-poll style API routes** and **no websockets**, so it will run
+almost anywhere. The only real decision is: *where do rooms live?*
+
+| Setup | Cost | Rooms survive restarts? | Good for |
+| --- | --- | --- | --- |
+| **Vercel Hobby + Supabase Free** | $0 | ✅ yes (Postgres) | the easiest "just give me a URL" option |
+| **Koyeb Free (Docker, Node server)** | $0 | ✅ yes (Supabase) | no cold start at request time, one always-on container |
+| **Render Free Web Service** | $0 | ✅ yes (Supabase) | simple Git deploys, but sleeps after 15 idle minutes |
+| **Vercel Hobby, no database** | $0 | ❌ no | solo play only — online lobbies break across instances |
+
+### The trap to avoid
+
+Without `DATABASE_URL` the app falls back to an **in-memory** room store. That is perfect for
+`npm run dev` / `npm run start` on one machine, and **silently broken on serverless**: Vercel runs many
+isolated instances, so Player A's "join" lands in a different process than the host's "sync" and the
+lobby never fills. Check `GET /api/health`:
+
+```json
+{ "ok": true, "mode": "postgres", "latencyMs": 12 }   // ✅ multi-instance safe
+{ "ok": true, "mode": "memory" }                       // ⚠️ single process only
+```
+
+### Recommended: Vercel + Supabase (both free)
+
+1. **Supabase** → create a project (free). *Project Settings → Database → Connection string →
+   **Transaction pooler*** (port `6543`), append `?sslmode=require`.
+2. Create the tables once, from your machine:
+   ```bash
+   DATABASE_URL="postgresql://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require" \
+     npx drizzle-kit push
+   ```
+3. **Vercel** → *Add New Project* → import this repo → framework preset **Next.js** (build
+   `npm run build`, no other config needed).
+4. Add the env var `DATABASE_URL` (the same pooler string) to *Production, Preview and Development*,
+   then deploy. Invite links automatically use the deployment origin.
+5. Hit `https://<your-app>.vercel.app/api/health` — it must say `"mode":"postgres"`.
+6. Point a free uptime monitor (UptimeRobot / cron-job.org, 5-minute interval) at `/api/health`. That
+   does two jobs at once: keeps the serverless functions warm *and* prevents a Supabase free project
+   from being paused for inactivity (Supabase pauses free projects after ~7 quiet days).
+
+### Alternative: one always-on container
+
+If you would rather not think about serverless instances at all, run the normal Node server
+(`npm run build && npm run start`, port 3000) on **Koyeb** — free single instance, 512 MB, Frankfurt or
+Washington DC, no cold start while traffic flows. **Render**'s free web service works too but sleeps
+after 15 minutes idle and takes ~1 minute to wake. On a single always-on container you can even skip
+Supabase entirely — the in-memory store is correct there — but a free Supabase project is still better:
+rooms then survive restarts and deploys.
+
+Both of these need a `Dockerfile`; on Koyeb pick the *Next.js / Node* buildpack and set
+`DATABASE_URL` as a secret.
+
+### What the free tiers actually cover
+
+- **Vercel Hobby**: 1,000,000 function invocations + 100 GB transfer / month. A 4-player race polls
+  every 220 ms during play (~4.5 req/s per player), so that is roughly **50–60 player-hours a day** —
+  plenty for friends, and Vercel pauses the feature rather than billing you if you exceed it.
+  Hobby is for **personal, non-commercial** use.
+- **Supabase Free**: 500 MB database (rooms + leaderboard are kilobytes), 2 active projects, no card.
+- **Koyeb / Render free**: one small container, no card to start on Koyeb; Render may ask for card
+  verification.
+
+### Free custom domain
+
+Cloudflare (§ free plan) in front of the deployment gives you free DNS, HTTPS and a domain like
+`race.yourname.dev` — Cloudflare Registrar sells domains at cost (~$10/yr) if you don't already own one.
 
 ## 📁 Project structure
 

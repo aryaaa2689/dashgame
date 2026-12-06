@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { MenuRow, ActionButton, Panel, Field, TextInput, Toggle } from "@/components/ui";
 import { CHAR_COLORS, HATS, TRACKS, BOT_NAMES } from "@/lib/track";
@@ -9,6 +9,8 @@ import type { RacerConfig, RaceResult, RaceEngine } from "@/game/engine";
 
 const RaceCanvas = dynamic(() => import("@/components/RaceCanvas"), { ssr: false });
 const CharacterPreview = dynamic(() => import("@/components/CharacterPreview"), { ssr: false });
+
+const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 type Screen = "menu" | "customize" | "leaderboard" | "friends" | "lobby" | "race" | "results";
 
@@ -111,18 +113,24 @@ export default function Home() {
   const clockOffset = useRef(0);
   const lobbySince = useRef(0);
 
-  useEffect(() => setProfile(loadProfile()), []);
-  const autoJoined = useRef(false);
+  // Client-only profile: load it once from localStorage in a layout effect
+  // (before paint, so no flash of the default name).
+  useIsoLayoutEffect(() => {
+    setProfile(loadProfile());
+  }, []);
 
+  /** Enter a room from an invite link (?room=CODE) exactly once. */
+  const autoJoinDone = useRef(false);
   useEffect(() => {
-    if (!profile.clientId || autoJoined.current) return;
+    if (!profile.clientId || autoJoinDone.current) return;
     const code = new URLSearchParams(window.location.search).get("room");
-    if (code) {
-      autoJoined.current = true;
+    if (!code) return;
+    autoJoinDone.current = true;
+    void (async () => {
+      await Promise.resolve();
       setJoinCode(code.toUpperCase());
-      void enterRoom("join", code.toUpperCase());
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      await liveRef.current.enterRoom("join", code.toUpperCase());
+    })();
   }, [profile.clientId]);
 
   useEffect(() => {
@@ -201,6 +209,7 @@ export default function Home() {
       if (!alive || !cur) return;
       try {
         const payload: Record<string, unknown> = {
+          ...profile,
           code: cur.code,
           clientId: profile.clientId,
           ...lastState.current,
@@ -233,34 +242,64 @@ export default function Home() {
     };
   }, [room?.code, screen, profile.clientId, api]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // host auto-start for public rooms
+  // Host auto-starts public rooms when they fill (or after a short wait).
+  // Private rooms stay manual so friends can join at their own pace.
   useEffect(() => {
-    if (screen !== "lobby" || !room || room.status !== "lobby") return;
+    if (screen !== "lobby" || !room || room.status !== "lobby" || !room.isPublic) return;
     const me = room.players.find((p) => p.clientId === profile.clientId);
-    if (!me?.isHost || !room.isPublic) return;
+    if (!me?.isHost) return;
     const full = room.players.length >= room.maxPlayers;
     const waited = Date.now() - lobbySince.current > 18000 && room.players.length >= 2;
-    if (full || waited) void startRace();
+    if (full || waited) void liveRef.current.startRace();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room, screen]);
 
   // launch race when server says racing
   useEffect(() => {
     if (screen !== "lobby" || !room || room.status !== "racing" || !room.startAt) return;
-    const list: RacerConfig[] = room.players.map((p) => ({
-      id: p.clientId,
-      name: p.clientId === profile.clientId ? "YOU" : p.name,
-      color: p.color,
-      hat: p.hat,
-      isPlayer: p.clientId === profile.clientId,
-      isRemote: p.clientId !== profile.clientId,
-    }));
-    const bots = makeBots(Math.max(0, 8 - list.length), [], 3);
-    setRacers([...list, ...bots]);
-    setTrackId(room.trackId);
-    setStartAt(room.startAt - clockOffset.current);
-    setScreen("race");
+    const serverStartAt = room.startAt;
+    let cancelled = false;
+    void (async () => {
+      // wait a tick so React finishes the current render batch before the
+      // screen swap to the (heavy) race canvas
+      await Promise.resolve();
+      if (cancelled) return;
+      const list: RacerConfig[] = room.players.map((p) => ({
+        id: p.clientId,
+        name: p.clientId === profile.clientId ? "YOU" : p.name,
+        color: p.color,
+        hat: p.hat,
+        isPlayer: p.clientId === profile.clientId,
+        isRemote: p.clientId !== profile.clientId,
+      }));
+      const bots = makeBots(Math.max(0, 8 - list.length), [], 3);
+      setRacers([...list, ...bots]);
+      setTrackId(room.trackId);
+      setStartAt(serverStartAt - clockOffset.current);
+      setScreen("race");
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [room, screen, profile.clientId]);
+
+  /** Host changes the circuit from the lobby; every client follows. */
+  const setRoomTrack = async (tid: string) => {
+    setTrackId(tid);
+    const cur = roomRef.current;
+    if (!cur) return;
+    try {
+      const st: RoomState = await api("/api/room/sync", {
+        code: cur.code,
+        clientId: profile.clientId,
+        trackId: tid,
+        ...lastState.current,
+      });
+      setRoom(st);
+    } catch {
+      /* transient */
+    }
+  };
 
   const startRace = async () => {
     const cur = roomRef.current;
@@ -277,6 +316,16 @@ export default function Home() {
       setError((e as Error).message);
     }
   };
+
+  // Always-current handles so long-lived effects (polling, auto-start) can
+  // call the newest closure without re-subscribing every render.
+  const liveRef = useRef({ startRace, enterRoom });
+  // Deliberately mutate after render: these are only read from timers/effects,
+  // never while rendering.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/immutability
+    liveRef.current = { startRace, enterRoom };
+  });
 
   const leaveRoom = async () => {
     const cur = roomRef.current;
@@ -319,6 +368,24 @@ export default function Home() {
     }
   };
 
+  /** Host re-opens an online room for a rematch. */
+  const rematch = async () => {
+    const cur = roomRef.current;
+    setResults([]);
+    setScreen("lobby");
+    if (!cur) {
+      setScreen("menu");
+      return;
+    }
+    try {
+      const st: RoomState = await api("/api/room", { action: "reset", code: cur.code });
+      setRoom(st);
+      lobbySince.current = Date.now();
+    } catch {
+      setScreen("menu");
+    }
+  };
+
   const loadBoard = async () => {
     try {
       const j = await api("/api/leaderboard");
@@ -327,6 +394,7 @@ export default function Home() {
   };
 
   const myResult = results.find((r) => r.isPlayer);
+  const isHost = !!room?.players.find((p) => p.clientId === profile.clientId)?.isHost;
 
   // ---------------- screens ----------------
   if (screen === "race")
@@ -350,17 +418,26 @@ export default function Home() {
 
   return (
     <main className="relative flex min-h-[100dvh] w-full flex-col items-center justify-center overflow-y-auto p-4 py-8 font-display">
-      {/* Backdrop */}
+      {/* Backdrop — pure CSS so the menu has no image dependency */}
       <div
-        className="fixed inset-0 scale-105"
+        className="fixed inset-0"
         style={{
-          backgroundImage: "url(/menu-bg.jpg)",
-          backgroundSize: "cover",
-          backgroundPosition: "center",
-          filter: "saturate(0.85) brightness(0.38) contrast(1.1)",
+          background:
+            "radial-gradient(120% 90% at 15% 0%, #0b3b4a 0%, transparent 55%)," +
+            "radial-gradient(100% 80% at 85% 10%, #14324f 0%, transparent 60%)," +
+            "linear-gradient(180deg, #061320 0%, #030c16 55%, #01060e 100%)",
         }}
       />
-      <div className="fixed inset-0 bg-gradient-to-b from-[#020914]/90 via-[#030d1a]/80 to-[#01060e]/95" />
+      <div
+        className="fixed inset-0 opacity-[0.16]"
+        style={{
+          backgroundImage:
+            "repeating-linear-gradient(115deg, rgba(0,240,255,.5) 0 1px, transparent 1px 46px)," +
+            "repeating-linear-gradient(65deg, rgba(0,240,255,.22) 0 1px, transparent 1px 46px)",
+          maskImage: "radial-gradient(ellipse at 50% 40%, black 0%, transparent 75%)",
+        }}
+      />
+      <div className="fixed inset-0 bg-gradient-to-b from-[#020914]/70 via-[#030d1a]/60 to-[#01060e]/80" />
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_50%_10%,rgba(0,240,255,.18),transparent_55%)]" />
 
       {/* Top Bar */}
@@ -719,6 +796,30 @@ export default function Home() {
               </span>
               <span>{TRACKS.find((t) => t.id === room.trackId)?.name}</span>
             </div>
+
+            {isHost && (
+              <Field label="Circuit">
+                <div className="grid grid-cols-2 gap-1.5">
+                  {TRACKS.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => {
+                        safeAudio(() => audio.uiClick());
+                        void setRoomTrack(t.id);
+                      }}
+                      className="truncate border px-2 py-2 text-[10px] font-bold uppercase tracking-wider rounded-md transition touch-manipulation"
+                      style={{
+                        borderColor: room.trackId === t.id ? "#00f0ff" : "rgba(255,255,255,.12)",
+                        background: room.trackId === t.id ? "rgba(0,240,255,.14)" : "rgba(255,255,255,.03)",
+                        color: room.trackId === t.id ? "#00f0ff" : "rgba(255,255,255,.6)",
+                      }}
+                    >
+                      {t.name}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+            )}
             <div className="mb-4 space-y-1.5">
               {Array.from({ length: room.maxPlayers }).map((_, i) => {
                 const p = room.players[i];
@@ -761,10 +862,17 @@ export default function Home() {
               })}
             </div>
 
-            {room.players.find((p) => p.clientId === profile.clientId)?.isHost ? (
-              <ActionButton full accent="primary" onClick={startRace}>
-                Start Race →
-              </ActionButton>
+            {isHost ? (
+              <>
+                <ActionButton full accent="primary" onClick={startRace}>
+                  {room.players.length > 1 ? "Start Race →" : "Race the AI →"}
+                </ActionButton>
+                {room.players.length === 1 && (
+                  <p className="mt-2 text-center font-mono text-[10px] uppercase tracking-[0.18em] text-white/35">
+                    Empty seats are filled with AI drivers
+                  </p>
+                )}
+              </>
             ) : (
               <div className="flex items-center justify-center gap-2 border border-white/12 bg-white/[0.04] py-3.5 font-mono text-xs font-bold uppercase tracking-[0.3em] text-cyan-300 rounded-lg">
                 <span className="h-2 w-2 animate-ping rounded-full bg-cyan-400" />
@@ -860,15 +968,14 @@ export default function Home() {
             </div>
 
             <div className="flex gap-2">
-              <ActionButton full accent="primary" onClick={() => playBots(trackId)}>
-                Race Again
+              <ActionButton full accent="primary" onClick={() => (mode === "online" ? void rematch() : playBots(trackId))}>
+                {mode === "online" ? "Back to Lobby" : "Race Again"}
               </ActionButton>
               <ActionButton
                 full
                 accent="ghost"
                 onClick={() => {
-                  setRoom(null);
-                  setScreen("menu");
+                  void leaveRoom();
                 }}
               >
                 Main Menu
