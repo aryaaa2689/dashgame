@@ -48,9 +48,9 @@ type Racer = {
   lane: number;
   laneVel: number;
   speed: number;
-  boost: number; // nitro ability charge (0..~1.6), decays
-  speedMod: number; // additive speed offset from +/- pickups, decays to 0
-  speedMult: number; // multiplicative burst from x pickups, decays to 1
+  boost: number;
+  speedMod: number;
+  speedMult: number;
   stun: number;
   air: number;
   airVel: number;
@@ -67,7 +67,13 @@ type Racer = {
 
 const BASE_SPEED = 48;
 
-/** Arcade racer floating nameplate / licence plate. */
+/** Lane offsets for the staggered starting grid, in lane units. */
+function gridSlot(index: number) {
+  const row = Math.floor(index / 2);
+  const col = index % 2;
+  return { lane: col === 0 ? -0.34 : 0.34, dist: -row * 10 };
+}
+
 function namePlate(text: string, accent: string, isPlayer: boolean) {
   const c = document.createElement("canvas");
   c.width = 512;
@@ -102,7 +108,6 @@ function namePlate(text: string, accent: string, isPlayer: boolean) {
   return sp;
 }
 
-/** Crisp numeric callout used for +N / -N / xN / ÷N feedback. */
 function textSprite(text: string, color: string, outline = "#050807", size = 128) {
   const c = document.createElement("canvas");
   c.width = 380;
@@ -130,7 +135,13 @@ function textSprite(text: string, color: string, outline = "#050807", size = 128
 }
 
 function pickupLabel(op: PickupOp, value: number) {
-  return op === "x" ? `×${value} NITRO!` : op === "÷" ? `÷${value} SLOW!` : op === "+" ? `+${value} SPEED!` : `-${value} SLOW!`;
+  return op === "x"
+    ? `×${value} NITRO!`
+    : op === "÷"
+      ? `÷${value} SLOW!`
+      : op === "+"
+        ? `+${value} SPEED!`
+        : `-${value} SLOW!`;
 }
 
 function pickupColor(op: PickupOp) {
@@ -139,7 +150,7 @@ function pickupColor(op: PickupOp) {
 
 export class RaceEngine {
   renderer: THREE.WebGLRenderer;
-  composer: EffectComposer;
+  composer: EffectComposer | null = null;
   scene = new THREE.Scene();
   camera: THREE.PerspectiveCamera;
   path: TrackPath;
@@ -150,6 +161,7 @@ export class RaceEngine {
   time = 0;
   startAtMs: number | null = null;
   running = true;
+  disposed = false;
   score = 0;
   boostCharge = 1;
   floaters: { sp: THREE.Sprite; life: number }[] = [];
@@ -161,14 +173,19 @@ export class RaceEngine {
   netPush?: (s: { dist: number; lane: number; hop: number; speed: number; finishTime?: number }) => void;
   remote = new Map<string, { dist: number; lane: number; hop: number; speed: number }>();
   camPos = new THREE.Vector3();
+  camLook = new THREE.Vector3();
   shake = 0;
   sun: THREE.DirectionalLight;
   lastWallSfx = -1;
-  private stepPhase = 0;
   private lastCountdown = -1;
   private lastPlace = -1;
+  private hudAt = 0;
+  private quality: "high" | "low" = "high";
   private speedLineMaterial!: THREE.LineBasicMaterial;
-  private speedLines: { line: THREE.Line; lane: number; phase: number; len: number; y: number }[] = [];
+  private speedLines: { line: THREE.Line; phase: number; len: number; y: number; side: number }[] = [];
+  private lastTime = 0;
+  private resizeObserver: ResizeObserver | null = null;
+  private canvas: HTMLCanvasElement;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -177,22 +194,32 @@ export class RaceEngine {
     onHud: (h: HudState) => void,
     onFinish: (r: RaceResult[]) => void,
   ) {
+    this.canvas = canvas;
     this.onHud = onHud;
     this.onFinish = onFinish;
     const def = getTrack(trackId);
     this.path = buildPath(def);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    this.renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // ---- Renderer: choose a sensible cap based on device class so phones
+    // don't try to render 3x DPR.
+    const coarse = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+    const dprCap = coarse ? 1.5 : 2;
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: !coarse,
+      powerPreference: "high-performance",
+      alpha: false,
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
+    this.renderer.shadowMap.enabled = !coarse;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.25;
+    this.renderer.toneMappingExposure = 1.15;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-    this.camera = new THREE.PerspectiveCamera(58, canvas.clientWidth / canvas.clientHeight, 0.5, 1500);
-    this.scene.fog = new THREE.Fog(new THREE.Color(def.fog), 110, 480);
+    this.camera = new THREE.PerspectiveCamera(64, 16 / 9, 0.4, 1400);
+    this.scene.fog = new THREE.Fog(new THREE.Color(def.fog), 150, 560);
+
     this.speedLineMaterial = new THREE.LineBasicMaterial({
       color: 0x00f0ff,
       transparent: true,
@@ -201,56 +228,65 @@ export class RaceEngine {
       blending: THREE.AdditiveBlending,
     });
 
-    const hemi = new THREE.HemisphereLight(0xdcefff, 0x223322, 0.85);
+    const hemi = new THREE.HemisphereLight(0xdfefff, 0x33402c, 1.5);
     this.scene.add(hemi);
-    const sun = new THREE.DirectionalLight(0xfff2d4, 2.2);
-    sun.position.set(35, 60, 25);
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(1536, 1536);
-    sun.shadow.camera.left = -30;
-    sun.shadow.camera.right = 30;
-    sun.shadow.camera.top = 30;
-    sun.shadow.camera.bottom = -30;
-    sun.shadow.camera.near = 5;
-    sun.shadow.camera.far = 160;
-    sun.shadow.bias = -0.0018;
-    sun.shadow.normalBias = 0.03;
+    const sun = new THREE.DirectionalLight(0xfff2d4, 2.4);
+    sun.position.set(40, 70, 30);
+    sun.castShadow = !coarse;
+    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.camera.left = -26;
+    sun.shadow.camera.right = 26;
+    sun.shadow.camera.top = 26;
+    sun.shadow.camera.bottom = -26;
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 190;
+    sun.shadow.bias = -0.0016;
+    sun.shadow.normalBias = 0.05;
     this.scene.add(sun);
     this.scene.add(sun.target);
     this.sun = sun;
-    const fill = new THREE.DirectionalLight(0xbfe3ff, 0.4);
-    fill.position.set(-25, 20, -15);
+    const fill = new THREE.DirectionalLight(0xbfe3ff, 0.55);
+    fill.position.set(-25, 30, -15);
     this.scene.add(fill);
 
     const w = buildWorld(this.scene, this.path);
     this.featureMeshes = w.featureMeshes;
 
-    this.composer = new EffectComposer(this.renderer);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    const bloom = new UnrealBloomPass(
-      new THREE.Vector2(canvas.clientWidth, canvas.clientHeight),
-      0.28,
-      0.7,
-      0.9,
-    );
-    this.composer.addPass(bloom);
-    this.composer.addPass(new OutputPass());
+    // ---- Post processing is optional: it needs several extra framebuffers, and
+    // on low-end GPUs / software rasterisers that can exhaust the context
+    // (which shows up as a black canvas).  Disable with ?bloom=0.
+    const bloomOn =
+      !coarse &&
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("bloom") !== "0";
+    if (bloomOn) {
+      try {
+        this.composer = new EffectComposer(this.renderer);
+        this.composer.addPass(new RenderPass(this.scene, this.camera));
+        this.composer.addPass(
+          new UnrealBloomPass(new THREE.Vector2(1, 1), 0.18, 0.6, 0.95),
+        );
+        this.composer.addPass(new OutputPass());
+      } catch {
+        this.composer = null;
+      }
+    }
 
-    // Arrange racers in a neat Staggered 2-by-2 Starting Grid so cars are NOT congested!
-    configs.forEach((cfg, i) => {
+    // ---- Grid: the player starts at the back of the pack so every opponent is
+    // ahead of the chase camera instead of parked behind it.
+    const ordered = [...configs].sort(
+      (a, b) => (a.isPlayer ? 1 : 0) - (b.isPlayer ? 1 : 0),
+    );
+    ordered.forEach((cfg, i) => {
       const parts = makeCar(cfg.color, cfg.hat);
       this.scene.add(parts.root);
 
-      const row = Math.floor(i / 2);
-      const col = i % 2;
-      const lane = col === 0 ? -0.42 : 0.42;
-      const startDist = -row * 8; // Row 0 is at 0, Row 1 at -8, Row 2 at -16, Row 3 at -24
-
+      const slot = gridSlot(i);
       const r: Racer = {
         cfg,
         parts,
-        dist: startDist,
-        lane,
+        dist: slot.dist,
+        lane: slot.lane,
         laneVel: 0,
         speed: 0,
         boost: 0,
@@ -263,7 +299,7 @@ export class RaceEngine {
         finished: false,
         finishTime: 0,
         nextFeature: 0,
-        targetLane: lane,
+        targetLane: slot.lane,
       };
 
       if (cfg.isPlayer) {
@@ -272,7 +308,7 @@ export class RaceEngine {
         this.scene.add(label);
         r.label = label;
         const arrow = new THREE.Mesh(
-          new THREE.ConeGeometry(0.3, 0.5, 4),
+          new THREE.ConeGeometry(0.26, 0.44, 4),
           new THREE.MeshBasicMaterial({ color: 0x00f0ff, depthTest: false, transparent: true, opacity: 0.95 }),
         );
         arrow.rotation.x = Math.PI;
@@ -287,28 +323,37 @@ export class RaceEngine {
       this.racers.push(r);
     });
 
-    for (let i = 0; i < 42; i++) {
+    // Fallback: if no player config was provided, promote the first racer.
+    if (!this.player && this.racers.length) {
+      this.player = this.racers[0];
+      this.player.cfg.isPlayer = true;
+    }
+
+    for (let i = 0; i < 36; i++) {
       const geom = new THREE.BufferGeometry();
       geom.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 0], 3));
       const line = new THREE.Line(geom, this.speedLineMaterial);
       line.frustumCulled = false;
       line.renderOrder = 2;
       this.scene.add(line);
-      const side = i % 2 === 0 ? -1 : 1;
       this.speedLines.push({
         line,
-        lane: side * (1.1 + Math.random() * 0.8),
         phase: Math.random() * 60,
         len: 8 + Math.random() * 14,
-        y: 0.8 + Math.random() * 1.8,
+        y: 0.9 + Math.random() * 1.8,
+        side: i % 2 === 0 ? -1 : 1,
       });
     }
 
+    if (process.env.NODE_ENV !== "production") {
+      (window as unknown as { __THREE?: typeof THREE }).__THREE = THREE;
+    }
     try {
       audio.resume();
       audio.startEngine();
     } catch {}
     this.bindInput(canvas);
+    this.observeSize();
     this.loop();
   }
 
@@ -335,6 +380,7 @@ export class RaceEngine {
     let touchId: number | null = null;
     let startX = 0;
     const pd = (e: PointerEvent) => {
+      if (e.pointerType === "mouse") return;
       if (touchId === null) {
         touchId = e.pointerId;
         startX = e.clientX;
@@ -342,9 +388,9 @@ export class RaceEngine {
     };
     const pm = (e: PointerEvent) => {
       if (e.pointerId !== touchId) return;
-      const dx = (e.clientX - startX) / (window.innerWidth * 0.22);
-      this.input.left = dx < -0.08 ? Math.min(1, -dx) : 0;
-      this.input.right = dx > 0.08 ? Math.min(1, dx) : 0;
+      const dx = (e.clientX - startX) / (window.innerWidth * 0.2);
+      this.input.left = dx < -0.06 ? Math.min(1, -dx) : 0;
+      this.input.right = dx > 0.06 ? Math.min(1, dx) : 0;
     };
     const pu = (e: PointerEvent) => {
       if (e.pointerId !== touchId) return;
@@ -366,20 +412,40 @@ export class RaceEngine {
   }
   unbind: () => void = () => {};
 
+  /** Keep the drawing buffer in sync with the element's real CSS size. */
+  private observeSize() {
+    const apply = () => {
+      const w = Math.max(1, this.canvas.clientWidth || window.innerWidth);
+      const h = Math.max(1, this.canvas.clientHeight || window.innerHeight);
+      this.resize(w, h);
+    };
+    apply();
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(apply);
+      this.resizeObserver.observe(this.canvas);
+    }
+    window.addEventListener("resize", apply);
+    window.addEventListener("orientationchange", apply);
+    (this as unknown as { _applySize?: () => void })._applySize = apply;
+  }
+
   touch(dir: -1 | 0 | 1) {
     this.input.left = dir === -1 ? 1 : 0;
     this.input.right = dir === 1 ? 1 : 0;
   }
+  setSteer(v: number) {
+    this.input.left = v < -0.05 ? Math.min(1, -v) : 0;
+    this.input.right = v > 0.05 ? Math.min(1, v) : 0;
+  }
   doJump() {
-    this.input.jump = true;
-    setTimeout(() => (this.input.jump = false), 120);
+    if (this.player.air <= 0.01) this.input.jump = true;
   }
   doBoost() {
     if (this.boostCharge >= 0.95 && !this.player.finished) {
       this.boostCharge = 0;
       this.player.boost = Math.max(this.player.boost, 1.8);
       this.spawnFloater(this.player, "NITRO BOOST!", "#00ffff");
-      this.shake = 0.6;
+      this.shake = 0.45;
       try {
         audio.turbo();
       } catch {}
@@ -393,13 +459,12 @@ export class RaceEngine {
   spawnFloater(r: Racer, text: string, color: string) {
     const sp = textSprite(text, color, "#111822", 130);
     const w = this.path.worldAt(r.dist, r.lane);
-    sp.position.set(w.x, w.y + 3.2, w.z);
+    sp.position.set(w.x, w.y + 3.4, w.z);
     sp.scale.set(3.6, 1.8, 1);
     this.scene.add(sp);
     this.floaters.push({ sp, life: 1 });
   }
 
-  // Arithmetic operator pickups directly affect car speed (+, -, x, ÷)
   applyFeature(r: Racer, f: Feature) {
     const isPlayer = r.cfg.isPlayer;
     if (f.type === "pickup") {
@@ -421,7 +486,7 @@ export class RaceEngine {
         r.stun = 0.3;
         if (isPlayer) {
           this.spawnFloater(r, pickupLabel(op, f.value), pickupColor(op));
-          this.shake = 0.6;
+          this.shake = 0.5;
           this.score = Math.max(0, this.score - f.value * 5);
           try {
             audio.pickupMinus(f.value);
@@ -429,24 +494,22 @@ export class RaceEngine {
         }
       } else if (op === "÷") {
         if (r.air > 0.35) return;
-        // Division cuts current speed in half/third!
         r.speedMult = Math.max(0.4, 1 / f.value);
         r.stumble = 1.2;
         r.stun = 0.4;
         if (isPlayer) {
           this.spawnFloater(r, pickupLabel(op, f.value), pickupColor(op));
-          this.shake = 0.7;
+          this.shake = 0.55;
           try {
             audio.pickupMinus(f.value);
           } catch {}
         }
       } else {
-        // "x" Multiplication
         r.speedMult = Math.max(r.speedMult, f.value * 1.1);
         if (isPlayer) {
           this.spawnFloater(r, pickupLabel(op, f.value), pickupColor(op));
           this.boostCharge = Math.min(1, this.boostCharge + 0.4);
-          this.shake = 0.6;
+          this.shake = 0.45;
           this.score += f.value * 25;
           try {
             audio.pickupMult(f.value);
@@ -472,6 +535,11 @@ export class RaceEngine {
         } catch {}
       }
     }
+  }
+
+  /** How far along the track a racer is, handling the pre-start run-in. */
+  racingProgress(dist: number) {
+    return Math.max(0, Math.min(1, dist / this.path.length));
   }
 
   stepRacer(r: Racer, dt: number, racing: boolean) {
@@ -504,10 +572,10 @@ export class RaceEngine {
       return;
     }
 
-    // ---- Car steering
+    // ---- Steering
     if (r.cfg.isPlayer) {
-      const steer = (this.input.right - this.input.left) * 3.8;
-      r.laneVel += (steer - r.laneVel) * Math.min(1, dt * 10);
+      const steer = (this.input.right - this.input.left) * 4.6;
+      r.laneVel += (steer - r.laneVel) * Math.min(1, dt * 14);
       if (this.input.jump && r.air <= 0.01) {
         r.airVel = 9.0;
         this.input.jump = false;
@@ -516,24 +584,28 @@ export class RaceEngine {
         } catch {}
       }
     } else {
-      // Bot AI steering: pick advantageous arithmetic gates (+, x), avoid bad gates (-, ÷)
       const skill = r.cfg.skill ?? 0.7;
-      const look = this.path.features.filter((f) => f.s > r.dist + 4 && f.s < r.dist + 45);
+      const look = this.path.features.filter((f) => f.s > r.dist + 4 && f.s < r.dist + 46);
       let want = r.targetLane;
       const good = look.find((f) => f.type === "pickup" && f.op !== "-" && f.op !== "÷");
       const bad = look.find(
         (f) =>
           ((f.type === "pickup" && (f.op === "-" || f.op === "÷")) || f.type === "bump") &&
-          Math.abs(f.lane - r.lane) < 0.28,
+          Math.abs(f.lane - r.lane) < 0.3,
       );
-      if (bad && Math.random() < skill) want = Math.max(-0.85, Math.min(0.85, bad.lane + (bad.lane > 0 ? -0.45 : 0.45)));
+      if (bad && Math.random() < skill)
+        want = Math.max(-0.85, Math.min(0.85, bad.lane + (bad.lane > 0 ? -0.42 : 0.42)));
       else if (good && Math.random() < skill * 0.7) want = good.lane;
-      r.targetLane = want;
-      r.laneVel += ((want - r.lane) * 3.2 - r.laneVel) * Math.min(1, dt * 6);
+      if (r.targetLane !== want && Math.abs(want - r.targetLane) > 0.02) r.targetLane = want;
+      r.laneVel += ((want - r.lane) * 3.4 - r.laneVel) * Math.min(1, dt * 8);
       if (
         Math.random() < dt * 1.4 * skill &&
         look.some(
-          (f) => f.type === "pickup" && (f.op === "-" || f.op === "÷") && Math.abs(f.lane - r.lane) < 0.3 && f.s - r.dist < 12,
+          (f) =>
+            f.type === "pickup" &&
+            (f.op === "-" || f.op === "÷") &&
+            Math.abs(f.lane - r.lane) < 0.32 &&
+            f.s - r.dist < 12,
         )
       )
         r.airVel = 9;
@@ -541,7 +613,7 @@ export class RaceEngine {
 
     r.lane += r.laneVel * dt;
 
-    // Track wall guardrail collision
+    // ---- Wall collision
     for (const edge of [-1, 1] as const) {
       if ((edge === -1 && r.lane < -1) || (edge === 1 && r.lane > 1)) {
         r.lane = edge;
@@ -549,7 +621,7 @@ export class RaceEngine {
         r.speedMod -= 2;
         r.stumble = Math.max(r.stumble, 0.5);
         if (r.cfg.isPlayer) {
-          this.shake = 0.35;
+          this.shake = 0.3;
           if (this.time - this.lastWallSfx > 0.35) {
             try {
               audio.wall();
@@ -560,18 +632,18 @@ export class RaceEngine {
       }
     }
 
-    // Car-to-Car Repulsion (prevents 8 cars from stacking into a clump)
+    // ---- Car-to-car repulsion
     for (const other of this.racers) {
       if (other === r) continue;
       const dDist = Math.abs(r.dist - other.dist);
       const dLane = Math.abs(r.lane - other.lane);
-      if (dDist < 3.8 && dLane < 0.32) {
+      if (dDist < 4 && dLane < 0.3) {
         const pushSide = r.lane >= other.lane ? 1 : -1;
         r.laneVel += pushSide * dt * 4.0;
       }
     }
 
-    // ---- Air Physics
+    // ---- Air physics
     if (r.airVel !== 0 || r.air > 0) {
       const wasAir = r.air > 0.05;
       r.air += r.airVel * dt;
@@ -587,7 +659,7 @@ export class RaceEngine {
       }
     }
 
-    // ---- Car Speed Calculation
+    // ---- Speed
     const slope = this.path.sample(r.dist).pitch;
     const skill = r.cfg.isPlayer ? 1 : 0.9 + (r.cfg.skill ?? 0.7) * 0.16;
     let target = BASE_SPEED * skill * (1 + r.boost * 0.6) - slope * 28 + r.speedMod;
@@ -604,13 +676,10 @@ export class RaceEngine {
     r.stumble = Math.max(0, r.stumble - dt * 2.2);
     r.dist += r.speed * dt;
 
-    // ---- Features / Pickups Check
-    while (
-      r.nextFeature < this.path.features.length &&
-      this.path.features[r.nextFeature].s < r.dist
-    ) {
+    // ---- Pickups
+    while (r.nextFeature < this.path.features.length && this.path.features[r.nextFeature].s < r.dist) {
       const f = this.path.features[r.nextFeature];
-      if (Math.abs(f.lane - r.lane) < f.half + 0.22) this.applyFeature(r, f);
+      if (Math.abs(f.lane - r.lane) < f.half + 0.18) this.applyFeature(r, f);
       r.nextFeature++;
     }
 
@@ -630,6 +699,7 @@ export class RaceEngine {
       audio.finish(livePlace <= 3);
     } catch {}
     setTimeout(() => {
+      if (this.disposed) return;
       const sorted = [...this.racers].sort(
         (a, b) => (b.finished ? 1e9 - b.finishTime : b.dist) - (a.finished ? 1e9 - a.finishTime : a.dist),
       );
@@ -649,7 +719,12 @@ export class RaceEngine {
   loop = () => {
     this.raf = requestAnimationFrame(this.loop);
     if (!this.running) return;
-    const dt = Math.min(0.05, this.clock.getDelta());
+
+    const now = performance.now();
+    const rawDt = (now - (this.lastTime || now)) / 1000;
+    this.lastTime = now;
+    const dt = Math.min(0.1, Math.max(0.001, rawDt));
+    this.trackPerf(rawDt);
 
     let countdown: number | null = null;
     let racing = true;
@@ -662,7 +737,6 @@ export class RaceEngine {
     }
     if (racing) this.time += dt;
 
-    // Countdown / start audio cues
     if (countdown !== null && countdown !== this.lastCountdown) {
       try {
         if (countdown > 0) audio.countdownBeep(countdown);
@@ -673,11 +747,9 @@ export class RaceEngine {
 
     for (const r of this.racers) this.stepRacer(r, dt, racing);
 
-    // Render placement
     const order = [...this.racers].sort((a, b) => b.dist - a.dist);
     const place = order.findIndex((r) => r === this.player) + 1;
 
-    // Position change audio stingers
     if (this.lastPlace > 0 && place !== this.lastPlace && !this.player.finished) {
       try {
         if (place < this.lastPlace) audio.overtake();
@@ -686,20 +758,24 @@ export class RaceEngine {
     }
     this.lastPlace = place;
 
-    // Reactive engine audio
     const sp01 = this.player.speed / 65;
     try {
       audio.updateEngine(racing && !this.player.finished ? sp01 : 0, this.player.air > 0.05 ? 1 : 0);
     } catch {}
 
-    // 3D Car Transforms & Animation
+    // ---- Car transforms + animation
     const t = this.time;
     for (const r of this.racers) {
       const w = this.path.worldAt(r.dist, r.lane);
       r.parts.root.position.set(w.x, w.y + r.air, w.z);
+      // yaw + bank + steering lean, all applied to the car root
+      const speedLean = Math.min(1, r.speed / 60);
+      r.parts.root.rotation.set(0, 0, 0);
       r.parts.root.rotation.y = w.yaw + Math.PI + r.laneVel * 0.1;
+      r.parts.root.rotation.z = -w.bank - (r.laneVel / 4.6) * 0.1;
+      r.parts.root.rotation.x = -this.path.sample(r.dist).pitch * 0.9 - r.airVel * 0.012 * speedLean;
 
-      const steerDir = Math.max(-1, Math.min(1, r.laneVel * 0.35));
+      const steerDir = Math.max(-1, Math.min(1, r.laneVel * 0.32));
       const isBoosting = r.boost > 0.2 || r.speedMult > 1.2;
 
       animateCar(
@@ -713,61 +789,75 @@ export class RaceEngine {
       );
 
       if (r.label) {
-        r.label.position.set(w.x, w.y + r.air + (r.cfg.isPlayer ? 2.4 : 2.1), w.z);
-        r.label.material.opacity = r.cfg.isPlayer ? 1 : 0.85;
+        r.label.position.set(w.x, w.y + r.air + (r.cfg.isPlayer ? 2.5 : 2.2), w.z);
+        const near = Math.abs(r.dist - this.player.dist);
+        const fade = r.cfg.isPlayer ? 1 : Math.max(0, Math.min(0.75, (near - 10) / 14));
+        r.label.material.opacity = fade;
+        r.label.visible = fade > 0.02;
+        if (!r.cfg.isPlayer) {
+          const sc = 0.82;
+          r.label.scale.set(2.1 * sc, 0.65 * sc, 1);
+        }
       }
       if (r.arrow) {
-        r.arrow.position.set(w.x, w.y + r.air + 2.85 + Math.sin(t * 6) * 0.15, w.z);
+        r.arrow.position.set(w.x, w.y + r.air + 2.95 + Math.sin(t * 6) * 0.12, w.z);
       }
     }
 
-    // Chase Camera positioned behind player's car
+    // ---- Chase camera: an offset boom, not a point behind the car, so the
+    // player's car always sits in the lower third of the screen.
     const p = this.player;
-    const back = this.path.worldAt(Math.max(0, p.dist - 9.5), p.lane * 0.5);
-    const ahead = this.path.worldAt(p.dist + 14, p.lane * 0.3);
-    const desired = new THREE.Vector3(back.x, back.y + 3.8 + p.air * 0.5, back.z);
-
-    if (this.camPos.lengthSq() === 0) this.camPos.copy(desired);
-    this.camPos.lerp(desired, Math.min(1, dt * 7));
-    this.camera.position.copy(this.camPos);
-
-    if (this.shake > 0) {
-      this.camera.position.x += (Math.random() - 0.5) * this.shake;
-      this.camera.position.y += (Math.random() - 0.5) * this.shake;
-      this.shake = Math.max(0, this.shake - dt * 2.2);
+    const look = this.camLookTarget(p);
+    const cam = this.camBoomTarget(p, look);
+    if (this.camFast) {
+      this.camPos.copy(cam);
+      this.camLook.copy(look);
+      this.camFast = false;
+    } else {
+      this.camPos.lerp(cam, Math.min(1, dt * 4.5));
+      this.camLook.lerp(look, Math.min(1, dt * 6));
     }
-    this.camera.lookAt(ahead.x, ahead.y + 1.6, ahead.z);
-    this.camera.fov += (58 + Math.min(18, (p.speedMult - 1) * 12 + p.boost * 10) - this.camera.fov) * Math.min(1, dt * 5);
+
+    const shake = this.shake;
+    this.camera.position.copy(this.camPos);
+    if (shake > 0) {
+      this.camera.position.x += (Math.random() - 0.5) * shake;
+      this.camera.position.y += (Math.random() - 0.5) * shake;
+      this.shake = Math.max(0, shake - dt * 2.2);
+    }
+    const bank = this.path.sample(p.dist).bank;
+    this.camera.up.set(-Math.sin(bank * 0.5), Math.cos(bank * 0.5), 0).normalize();
+    this.camera.lookAt(this.camLook);
+    const targetFov = 66 + Math.min(13, (p.speedMult - 1) * 9 + p.boost * 8);
+    this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 4);
     this.camera.updateProjectionMatrix();
 
-    // High speed streaks on turbo
+    // ---- Speed streaks
     const streakIntensity = Math.max(
       0,
       Math.min(1, (p.speed - 48) / 40 + p.boost * 0.4 + Math.max(0, p.speedMult - 1) * 0.25),
     );
-    this.speedLineMaterial.opacity = streakIntensity * 0.5;
-    const attrTmp = new THREE.Vector3();
+    this.speedLineMaterial.opacity = streakIntensity * 0.45;
     for (const sLine of this.speedLines) {
       sLine.line.visible = streakIntensity > 0.03;
       if (!sLine.line.visible) continue;
-      const s0 = p.dist + 5 + ((this.time * 80 + sLine.phase) % 48);
+      const s0 = p.dist + 4 + ((this.time * 80 + sLine.phase) % 46);
       const s1 = s0 - sLine.len;
-      const a = this.path.worldAt(s0, sLine.lane);
-      const b = this.path.worldAt(s1, sLine.lane * 0.96);
+      const a = this.path.worldAt(s0, sLine.side * 1.02);
+      const b = this.path.worldAt(s1, sLine.side * 0.98);
       const pos = sLine.line.geometry.getAttribute("position") as THREE.BufferAttribute;
-      attrTmp.set(a.x, a.y + sLine.y, a.z);
-      pos.setXYZ(0, attrTmp.x, attrTmp.y, attrTmp.z);
-      attrTmp.set(b.x, b.y + sLine.y * 0.72, b.z);
-      pos.setXYZ(1, attrTmp.x, attrTmp.y, attrTmp.z);
+      pos.setXYZ(0, a.x, a.y + sLine.y, a.z);
+      pos.setXYZ(1, b.x, b.y + sLine.y * 0.72, b.z);
       pos.needsUpdate = true;
+      sLine.line.geometry.computeBoundingSphere();
     }
 
-    // Sun light follows player for shadows
+    // ---- Sun follow
     const pw = this.path.worldAt(p.dist, p.lane);
-    this.sun.position.set(pw.x + 35, pw.y + 60, pw.z + 25);
+    this.sun.position.set(pw.x + 40, pw.y + 70, pw.z + 30);
     this.sun.target.position.set(pw.x, pw.y, pw.z);
 
-    // Floaters
+    // ---- Floaters
     for (let i = this.floaters.length - 1; i >= 0; i--) {
       const f = this.floaters[i];
       f.life -= dt * 0.85;
@@ -779,7 +869,7 @@ export class RaceEngine {
       }
     }
     for (const m of this.featureMeshes) {
-      if (m.userData.bob) m.position.y += Math.sin(t * 3 + (m.userData.t0 ?? 0)) * dt * 0.4;
+      if (m.userData.bob) m.position.y += Math.sin(t * 3 + (m.userData.t0 ?? 0)) * dt * 0.25;
     }
 
     this.boostCharge = Math.min(1, this.boostCharge + dt * 0.08);
@@ -793,42 +883,118 @@ export class RaceEngine {
         finishTime: p.finished ? p.finishTime : undefined,
       });
 
-    this.onHud({
-      place,
-      total: this.racers.length,
-      progress: Math.min(1, p.dist / this.path.length),
-      countdown,
-      speed: p.speed,
-      boostCharge: this.boostCharge,
-      time: this.time,
-      score: this.score,
-      finished: p.finished,
-      racers: order.map((r) => ({
-        id: r.cfg.id,
-        name: r.cfg.name,
-        color: r.cfg.color,
-        progress: Math.min(1, Math.max(0, r.dist / this.path.length)),
-        isPlayer: !!r.cfg.isPlayer,
-      })),
-    });
+    // HUD only needs ~20 fps; React re-renders are the expensive part.
+    if (now - this.hudAt > 50) {
+      this.hudAt = now;
+      this.onHud({
+        place,
+        total: this.racers.length,
+        progress: Math.max(0, Math.min(1, p.dist / this.path.length)),
+        countdown,
+        speed: p.speed,
+        boostCharge: this.boostCharge,
+        time: this.time,
+        score: this.score,
+        finished: p.finished,
+        racers: order.map((r) => ({
+          id: r.cfg.id,
+          name: r.cfg.name,
+          color: r.cfg.color,
+          progress: this.racingProgress(r.dist),
+          isPlayer: !!r.cfg.isPlayer,
+        })),
+      });
+    }
 
-    this.composer.render();
+    if (this.composer) this.composer.render();
+    else this.renderer.render(this.scene, this.camera);
   };
+
+  camFast = true;
+
+  /** Sample the frame rate and shed resolution on slow devices. */
+  private perfAcc = 0;
+  private perfFrames = 0;
+  private perfDrops = 0;
+  private trackPerf(rawDt: number) {
+    if (this.quality === "low") return;
+    this.perfAcc += rawDt;
+    this.perfFrames++;
+    if (this.perfAcc < 1.5) return;
+    const fps = this.perfFrames / this.perfAcc;
+    this.perfAcc = 0;
+    this.perfFrames = 0;
+    if (fps < 34) {
+      this.perfDrops++;
+      const dpr = this.renderer.getPixelRatio();
+      if (this.perfDrops === 1 && dpr > 1) {
+        this.renderer.setPixelRatio(Math.max(1, dpr * 0.75));
+        this.composer?.setPixelRatio(this.renderer.getPixelRatio());
+        const el = this.canvas;
+        this.resize(el.clientWidth || 1, el.clientHeight || 1);
+      } else if (this.perfDrops >= 2) {
+        this.quality = "low";
+        this.renderer.shadowMap.enabled = false;
+        this.composer = null;
+        const el = this.canvas;
+        this.resize(el.clientWidth || 1, el.clientHeight || 1);
+      }
+    }
+  }
+
+  /** Point the car should occupy on screen — slightly above and ahead of it. */
+  private camLookTarget(p: Racer) {
+    const portrait = this.camera.aspect < 1;
+    const base = this.path.worldAt(p.dist + (portrait ? 20 : 16), p.lane * 0.35);
+    return new THREE.Vector3(base.x, base.y + (portrait ? 1.6 : 1.15), base.z);
+  }
+
+  /** Boom position: behind and above the car, but always over the tarmac. */
+  private camBoomTarget(p: Racer, look: THREE.Vector3) {
+    const portrait = this.camera.aspect < 1;
+    const boom = (portrait ? 10.6 : 8.6) + Math.min(3, p.speed / 36);
+    // Sample the circuit behind the car and clamp the lateral offset, so a
+    // tight bend can never swing the camera out into the tree line.
+    const lane = Math.max(-0.55, Math.min(0.55, p.lane * 0.45));
+    const back = this.path.worldAt(p.dist - boom, lane);
+    const height = (portrait ? 4.5 : 3.15) + p.air * 0.3 + this.shake * 0.1;
+    return new THREE.Vector3(
+      back.x + (look.x - back.x) * 0.06,
+      back.y + height,
+      back.z + (look.z - back.z) * 0.06,
+    );
+  }
 
   resize(w: number, h: number) {
     this.renderer.setSize(w, h, false);
-    this.composer.setSize(w, h);
-    this.camera.aspect = w / h;
+    this.composer?.setSize(w, h);
+    this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
   }
 
   dispose() {
+    this.disposed = true;
     this.running = false;
     cancelAnimationFrame(this.raf);
     this.unbind();
+    this.resizeObserver?.disconnect();
+    const apply = (this as unknown as { _applySize?: () => void })._applySize;
+    if (apply) {
+      window.removeEventListener("resize", apply);
+      window.removeEventListener("orientationchange", apply);
+    }
     try {
       audio.stopEngine();
     } catch {}
+    this.scene.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh && !(o as THREE.Line).isLine) return;
+      mesh.geometry?.dispose();
+      const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
+      if (Array.isArray(mat)) mat.forEach((mm) => mm.dispose());
+      else mat?.dispose();
+    });
+    this.composer?.dispose?.();
     this.renderer.dispose();
   }
 }

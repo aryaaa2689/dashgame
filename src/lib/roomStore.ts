@@ -3,7 +3,7 @@ import { rooms, roomPlayers } from "@/db/schema";
 import { and, eq, lt, sql } from "drizzle-orm";
 import { TRACKS } from "@/lib/track";
 
-export const STALE_MS = 20000;
+export const STALE_MS = 30000;
 
 export type MemoryPlayer = {
   id: number;
@@ -33,11 +33,35 @@ export type MemoryRoom = {
   createdAt: Date;
 };
 
-// In-memory fallback tables
-const memoryRooms = new Map<string, MemoryRoom>();
-const memoryPlayers = new Map<string, MemoryPlayer[]>(); // roomCode -> players
-let memRoomId = 1;
-let memPlayerId = 1;
+/**
+ * In-memory fallback tables.
+ *
+ * These MUST live on `globalThis`: Next.js bundles every route handler
+ * separately, so a module-level Map would give `/api/room` and
+ * `/api/room/sync` their own private copies and rooms created in one route
+ * would be invisible to the other.
+ */
+type MemoryStore = {
+  rooms: Map<string, MemoryRoom>;
+  players: Map<string, MemoryPlayer[]>;
+  roomId: number;
+  playerId: number;
+};
+
+const globalStore = globalThis as typeof globalThis & { __turboRacersStore?: MemoryStore };
+const store: MemoryStore =
+  globalStore.__turboRacersStore ??
+  (globalStore.__turboRacersStore = {
+    rooms: new Map<string, MemoryRoom>(),
+    players: new Map<string, MemoryPlayer[]>(),
+    roomId: 1,
+    playerId: 1,
+  });
+
+const memoryRooms = store.rooms;
+const memoryPlayers = store.players;
+const memRoomId = () => store.roomId++;
+const memPlayerId = () => store.playerId++;
 
 export function makeCode() {
   const alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -82,6 +106,10 @@ export async function roomState(code: string) {
       .from(roomPlayers)
       .where(eq(roomPlayers.roomCode, code))
       .orderBy(roomPlayers.id);
+    // A room row without any players means the player rows live in the
+    // in-memory fallback (e.g. the DB was unreachable during join), so prefer
+    // memory when it knows about this room.
+    if (players.length === 0 && memoryRooms.has(code)) return memoryRoomState(code);
     return {
       code: room.code,
       trackId: room.trackId,
@@ -137,6 +165,95 @@ function memoryRoomState(code: string) {
   };
 }
 
+/**
+ * Writes the local player's race state and (optionally) starts the race,
+ * entirely in memory.  Used whenever the database is unavailable — it must
+ * behave exactly like the SQL path, otherwise online racing silently breaks.
+ */
+export function memorySync(
+  code: string,
+  clientId: string,
+  b: {
+    leave?: boolean;
+    start?: boolean;
+    dist?: number;
+    lane?: number;
+    hop?: number;
+    speed?: number;
+    finishTime?: number;
+    ready?: boolean;
+    trackId?: string;
+    name?: string;
+    color?: string;
+    hat?: string;
+  },
+) {
+  const room = memoryRooms.get(code);
+  if (!room) return null;
+  const players = memoryPlayers.get(code) ?? [];
+
+  if (b.leave) {
+    memoryPlayers.set(
+      code,
+      players.filter((p) => p.clientId !== clientId),
+    );
+    return memoryRoomState(code);
+  }
+
+  let me = players.find((p) => p.clientId === clientId);
+  if (!me && room.status === "lobby" && players.length < room.maxPlayers) {
+    // Self-healing rejoin: a backgrounded tab can miss its heartbeat and get
+    // pruned, so bring the player straight back instead of dropping them.
+    me = {
+      id: memPlayerId(),
+      roomCode: code,
+      clientId,
+      name: String(b.name ?? "Racer").slice(0, 14),
+      color: String(b.color ?? "#ffffff"),
+      hat: String(b.hat ?? "none"),
+      isHost: players.length === 0,
+      ready: true,
+      dist: 0,
+      lane: 0,
+      hop: 0,
+      speed: 0,
+      finishTime: null,
+      updatedAt: new Date(),
+    };
+    players.push(me);
+    memoryPlayers.set(code, players);
+  }
+  if (me) {
+    if (typeof b.dist === "number") me.dist = b.dist;
+    if (typeof b.lane === "number") me.lane = b.lane;
+    if (typeof b.hop === "number") me.hop = b.hop;
+    if (typeof b.speed === "number") me.speed = b.speed;
+    if (typeof b.finishTime === "number") me.finishTime = b.finishTime;
+    if (typeof b.ready === "boolean") me.ready = b.ready;
+    if (b.name) me.name = String(b.name).slice(0, 14);
+    if (b.color) me.color = String(b.color);
+    if (b.hat) me.hat = String(b.hat);
+    me.updatedAt = new Date();
+  }
+
+  if (b.trackId && room.status === "lobby") {
+    room.trackId = String(b.trackId);
+  }
+
+  if (b.start && room.status === "lobby") {
+    room.status = "racing";
+    room.startAt = new Date(Date.now() + 4200);
+  }
+
+  // Everyone finishing closes the room out.
+  if (room.status === "racing" && players.length > 0) {
+    const allDone = players.every((p) => typeof p.finishTime === "number");
+    if (allDone) room.status = "finished";
+  }
+
+  return memoryRoomState(code);
+}
+
 export type RoomState = NonNullable<Awaited<ReturnType<typeof roomState>>>;
 
 export async function createRoom(opts: { isPublic: boolean; trackId?: string }) {
@@ -165,7 +282,7 @@ function memoryCreateRoom(isPublic: boolean, trackId: string) {
     const code = makeCode();
     if (memoryRooms.has(code)) continue;
     const room: MemoryRoom = {
-      id: memRoomId++,
+      id: memRoomId(),
       code,
       trackId,
       status: "lobby",
@@ -179,6 +296,25 @@ function memoryCreateRoom(isPublic: boolean, trackId: string) {
     return room;
   }
   throw new Error("could not allocate room code");
+}
+
+/**
+ * Wipe race progress and reopen the lobby (used by "Race again" in online
+ * rooms).  The host is the only caller, so it is safe to reset unconditionally.
+ */
+export function memoryResetRoom(code: string) {
+  const room = memoryRooms.get(code);
+  if (!room) return;
+  room.status = "lobby";
+  room.startAt = null;
+  for (const p of memoryPlayers.get(code) ?? []) {
+    p.finishTime = null;
+    p.dist = 0;
+    p.lane = 0;
+    p.hop = 0;
+    p.speed = 0;
+    p.updatedAt = new Date();
+  }
 }
 
 export async function joinRoom(params: {
@@ -234,7 +370,7 @@ function memoryJoinRoom(params: {
     if (players.length >= room.maxPlayers) return { error: "Room is full" as const };
     if (room.status !== "lobby") return { error: "Race already started" as const };
     const newPlayer: MemoryPlayer = {
-      id: memPlayerId++,
+      id: memPlayerId(),
       roomCode: code,
       clientId,
       name: params.name,

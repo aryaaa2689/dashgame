@@ -17,7 +17,14 @@ export default function CharacterPreview({
 
   useEffect(() => {
     const canvas = ref.current!;
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    let disposed = false;
+    let raf = 0;
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    } catch {
+      return;
+    }
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -71,10 +78,10 @@ export default function CharacterPreview({
     });
     scene.add(parts.root);
 
-    let raf = 0;
     const clock = new THREE.Clock();
     let t = 0;
     const loop = () => {
+      if (disposed) return;
       raf = requestAnimationFrame(loop);
       const dt = clock.getDelta();
       t += dt;
@@ -87,18 +94,30 @@ export default function CharacterPreview({
     loop();
 
     const onResize = () => {
-      const w = canvas.clientWidth;
-      const h = canvas.clientHeight;
+      const w = Math.max(1, canvas.clientWidth);
+      const h = Math.max(1, canvas.clientHeight);
       renderer.setSize(w, h, false);
       cam.aspect = w / h;
       cam.updateProjectionMatrix();
     };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
+    ro?.observe(canvas);
     window.addEventListener("resize", onResize);
     onResize();
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(raf);
+      ro?.disconnect();
       window.removeEventListener("resize", onResize);
+      scene.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        mesh.geometry?.dispose();
+        const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
+        if (Array.isArray(mat)) mat.forEach((mm) => mm.dispose());
+        else mat?.dispose();
+      });
       renderer.dispose();
     };
   }, [color, hat]);

@@ -32,7 +32,7 @@ export const TRACKS: TrackDef[] = [
     name: "Emerald Speedway",
     subtitle: "Wide 4-lane circuit • Big arithmetic boosts",
     seed: 1337,
-    width: 28,
+    width: 26,
     segments: [
       { len: 90, curve: 0, slope: 0 },
       { len: 120, curve: 0.012, slope: 0.05 },
@@ -55,7 +55,7 @@ export const TRACKS: TrackDef[] = [
     name: "Apex Raceway",
     subtitle: "High-speed turns • Division traps",
     seed: 90210,
-    width: 30,
+    width: 27,
     segments: [
       { len: 80, curve: 0, slope: 0 },
       { len: 100, curve: 0.026, slope: 0.08 },
@@ -78,7 +78,7 @@ export const TRACKS: TrackDef[] = [
     name: "Thunder GP",
     subtitle: "Mega ramp jump • Speed multipliers",
     seed: 4242,
-    width: 30,
+    width: 27,
     segments: [
       { len: 100, curve: 0, slope: 0.02 },
       { len: 140, curve: -0.01, slope: 0.12 },
@@ -101,7 +101,7 @@ export const TRACKS: TrackDef[] = [
     name: "Sunset Circuit",
     subtitle: "Sweeping straights • Sprint finish",
     seed: 777,
-    width: 28,
+    width: 26,
     segments: [
       { len: 110, curve: 0, slope: 0 },
       { len: 130, curve: 0.018, slope: -0.05 },
@@ -144,20 +144,68 @@ export type Sample = {
   z: number;
   yaw: number;
   pitch: number;
+  bank: number;
+  curv: number;
+};
+
+export type TrackFrame = {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  /** Unit tangent (direction of travel). */
+  fx: number;
+  fy: number;
+  fz: number;
+  /** Unit right vector (already banked). */
+  rx: number;
+  ry: number;
+  rz: number;
+  /** Unit up vector (surface normal, already banked). */
+  ux: number;
+  uy: number;
+  uz: number;
 };
 
 export type TrackPath = {
   def: TrackDef;
   length: number;
   step: number;
+  /** Distance (metres) of road built *behind* the start line, so the camera
+   * never sees the edge of the world when it sits behind the grid. */
+  pad: number;
   points: Sample[];
   features: Feature[];
   sample(s: number): Sample;
   sideVector(yaw: number): { x: number; z: number };
-  worldAt(s: number, lane: number): { x: number; y: number; z: number; yaw: number };
+  worldAt(s: number, lane: number): { x: number; y: number; z: number; yaw: number; bank: number };
+  frameAt(s: number, lane: number): TrackFrame;
 };
 
 const cache = new Map<string, TrackPath>();
+
+/** Move an angle to the closest equivalent to `ref` (keeps yaw continuous). */
+function unwrap(angle: number, ref: number) {
+  let a = angle;
+  while (a - ref > Math.PI) a -= Math.PI * 2;
+  while (a - ref < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+/** One pass of a box blur (edge clamped) over a 1 m sampled array. */
+function smooth(arr: Float32Array, radius: number): Float32Array {
+  const n = arr.length;
+  const out = new Float32Array(n);
+  const r = Math.max(1, Math.round(radius));
+  let sum = 0;
+  for (let k = -r; k <= r; k++) sum += arr[Math.min(n - 1, Math.max(0, k))];
+  for (let i = 0; i < n; i++) {
+    out[i] = sum / (2 * r + 1);
+    sum -= arr[Math.min(n - 1, Math.max(0, i - r))];
+    sum += arr[Math.min(n - 1, Math.max(0, i + r + 1))];
+  }
+  return out;
+}
 
 export function buildPath(def: TrackDef): TrackPath {
   const cached = cache.get(def.id);
@@ -165,117 +213,131 @@ export function buildPath(def: TrackDef): TrackPath {
 
   const step = 2;
   const total = trackLength(def);
+
+  // ---- 1 m curvature / slope sampling, then smoothed.  Piecewise-constant
+  // segment values would make the road snap between directions; blurring the
+  // values gives long, continuous racing-line curves and gentle gradients.
+  const n1 = Math.ceil(total) + 2;
+  const curveRaw = new Float32Array(n1);
+  const slopeRaw = new Float32Array(n1);
+  {
+    let acc = 0;
+    let seg = 0;
+    let left = def.segments[0].len;
+    for (let i = 0; i < n1; i++) {
+      while (acc >= left && seg < def.segments.length - 1) {
+        acc -= left;
+        seg++;
+        left = def.segments[seg].len;
+      }
+      curveRaw[i] = def.segments[seg].curve;
+      slopeRaw[i] = def.segments[seg].slope;
+      acc++;
+    }
+  }
+  let curve = smooth(curveRaw, 26);
+  curve = smooth(curve, 14);
+  let slope = smooth(slopeRaw, 22);
+  slope = smooth(slope, 12);
+
+  // Gentle banking proportional to curvature (negative = outer edge raised).
+  const bank = new Float32Array(n1);
+  for (let i = 0; i < n1; i++) bank[i] = Math.max(-0.22, Math.min(0.22, curve[i] * 9));
+  const bankS = smooth(bank, 18);
+
+  const pad = 90;
   const points: Sample[] = [];
   let x = 0;
   let y = 0;
   let z = 0;
   let yaw = 0;
-
-  let segIdx = 0;
-  let segLeft = def.segments[0].len;
-  for (let s = 0; s <= total + step; s += step) {
-    const seg = def.segments[Math.min(segIdx, def.segments.length - 1)];
-    const pitch = Math.atan(seg.slope);
-    points.push({ x, y, z, yaw, pitch });
-    // advance
-    yaw += seg.curve * step;
+  // Run-in before the start line: straight run-up so the grid has road behind it.
+  for (let d = pad; d > 0; d -= step) {
+    points.push({
+      x: -Math.sin(0) * d,
+      y: 0,
+      z: -Math.cos(0) * d,
+      yaw: 0,
+      pitch: points.length ? points[points.length - 1].pitch : 0,
+      bank: 0,
+      curv: 0,
+    });
+  }
+  const first = points.length;
+  for (let i = 0; i < n1; i += step) {
+    const c = curve[Math.min(n1 - 1, i)];
+    const sl = slope[Math.min(n1 - 1, i)];
+    // pitch = angle of climb; use atan(slope) so steep sections stay stable.
+    points.push({ x, y, z, yaw, pitch: Math.atan(sl), bank: bankS[Math.min(n1 - 1, i)], curv: c });
+    // integrate forward
+    yaw = unwrap(yaw + c * step, yaw);
     x += Math.sin(yaw) * step;
     z += Math.cos(yaw) * step;
-    y += seg.slope * step;
-    segLeft -= step;
-    if (segLeft <= 0 && segIdx < def.segments.length - 1) {
-      segIdx++;
-      segLeft = def.segments[segIdx].len;
-    }
+    y += sl * step;
   }
 
-  // deterministic arithmetic features (+, -, x, ÷)
+  // ---- deterministic arithmetic features (+, -, x, ÷)
   const rnd = mulberry32(def.seed);
   const features: Feature[] = [];
 
-  // Spread features across the wide 4-lane road:
-  // Lanes can be roughly -0.75, -0.25, 0.25, 0.75
-  const lanes = [-0.72, -0.24, 0.24, 0.72];
+  // Tight, readable 4-lane road.  Lane offsets in world units are about
+  // ±7.5 and ±2.5 on a 26 m wide road, so every gate is reachable in one
+  // clear steering move.
+  const lanes = [-0.6, -0.2, 0.2, 0.6];
+  const halfW = def.width / 2 - 1.5;
+  const gateHalf = 1.9 / halfW; // ~3.8 m wide gate, in lane units
 
-  for (let s = 70; s < total - 80; s += 24 + rnd() * 20) {
-    const pickLane = lanes[Math.floor(rnd() * lanes.length)];
+  const push = (f: Omit<Feature, "half">) => features.push({ ...f, half: gateHalf });
+
+  for (let s = 78; s < total - 90; s += 30 + rnd() * 18) {
+    const lane = lanes[Math.floor(rnd() * lanes.length)];
     const roll = rnd();
+    const ss = Math.round(s);
 
-    if (pickLane === undefined) continue;
-
-    if (roll < 0.32) {
-      // "+N" speed addition pickup (Green)
-      features.push({
-        s: Math.round(s),
-        lane: pickLane,
-        half: 0.22,
-        type: "pickup",
-        op: "+",
-        value: 2 + Math.floor(rnd() * 6), // +2 to +7
-      });
-    } else if (roll < 0.52) {
-      // "-N" speed subtraction pickup (Orange/Red)
-      features.push({
-        s: Math.round(s),
-        lane: pickLane,
-        half: 0.22,
-        type: "pickup",
-        op: "-",
-        value: 2 + Math.floor(rnd() * 5), // -2 to -6
-      });
-    } else if (roll < 0.68) {
-      // "÷N" speed division trap (Pink/Crimson) - cuts speed!
-      features.push({
-        s: Math.round(s),
-        lane: pickLane,
-        half: 0.22,
-        type: "pickup",
-        op: "÷",
-        value: 2 + Math.floor(rnd() * 2), // ÷2 or ÷3
-      });
-    } else if (roll < 0.82) {
-      // "xN" speed multiplier pickup (Gold/Yellow) - super boost!
-      features.push({
-        s: Math.round(s),
-        lane: pickLane,
-        half: 0.22,
-        type: "pickup",
-        op: "x",
-        value: 2 + Math.floor(rnd() * 2), // x2 or x3
-      });
+    if (roll < 0.3) {
+      push({ s: ss, lane, type: "pickup", op: "+", value: 2 + Math.floor(rnd() * 5) });
+    } else if (roll < 0.48) {
+      push({ s: ss, lane, type: "pickup", op: "-", value: 2 + Math.floor(rnd() * 4) });
+    } else if (roll < 0.62) {
+      push({ s: ss, lane, type: "pickup", op: "÷", value: 2 + Math.floor(rnd() * 2) });
+    } else if (roll < 0.8) {
+      push({ s: ss, lane, type: "pickup", op: "x", value: 2 + Math.floor(rnd() * 2) });
     } else if (roll < 0.92) {
-      // Ramp jump
-      features.push({ s: Math.round(s), lane: pickLane, half: 0.2, type: "ramp", value: 2 });
+      push({ s: ss, lane, type: "ramp", value: 2 });
     } else {
-      // Bumpy hazard
-      features.push({ s: Math.round(s), lane: pickLane, half: 0.2, type: "bump", value: -1 });
+      push({ s: ss, lane, type: "bump", value: -1 });
     }
 
-    // Often place a contrasting gate on an adjacent lane (e.g. +5 vs ÷2 risk/reward choice!)
-    if (rnd() > 0.35) {
-      const otherLane = lanes.find((l) => Math.abs(l - pickLane) > 0.3 && Math.abs(l - pickLane) < 0.8) ?? -pickLane;
-      const goodChoice = roll >= 0.32; // if main was bad, give a good choice, and vice versa
-      features.push({
-        s: Math.round(s),
-        lane: otherLane,
-        half: 0.22,
-        type: "pickup",
-        op: goodChoice ? "+" : "x",
-        value: goodChoice ? 3 + Math.floor(rnd() * 5) : 2,
-      });
-    }
+    // Always give the driver a genuine risk/reward choice on the other side.
+    const others = lanes.filter((l) => Math.abs(l - lane) > 0.3);
+    const otherLane = others[Math.floor(rnd() * others.length)];
+    const good = roll >= 0.48;
+    push({
+      s: ss,
+      lane: otherLane,
+      type: "pickup",
+      op: good ? "+" : "x",
+      value: good ? 3 + Math.floor(rnd() * 4) : 2,
+    });
+  }
+
+  // The run-in pitch should blend into the first real slope.
+  if (first > 0 && points.length > first) {
+    const p0 = points[first];
+    for (let i = 0; i < first; i++) points[i].pitch = p0.pitch;
   }
 
   const path: TrackPath = {
     def,
     length: total,
     step,
+    pad,
     points,
     features,
     sample(s: number) {
-      const clamped = Math.max(0, Math.min(total, s));
-      const f = clamped / step;
-      const i = Math.min(points.length - 2, Math.floor(f));
+      const clamped = Math.max(-pad, Math.min(total, s));
+      const f = (clamped + pad) / step;
+      const i = Math.min(points.length - 2, Math.max(0, Math.floor(f)));
       const t = f - i;
       const a = points[i];
       const b = points[i + 1];
@@ -285,6 +347,8 @@ export function buildPath(def: TrackDef): TrackPath {
         z: a.z + (b.z - a.z) * t,
         yaw: a.yaw + (b.yaw - a.yaw) * t,
         pitch: a.pitch + (b.pitch - a.pitch) * t,
+        bank: a.bank + (b.bank - a.bank) * t,
+        curv: a.curv + (b.curv - a.curv) * t,
       };
     },
     sideVector(yaw: number) {
@@ -293,8 +357,76 @@ export function buildPath(def: TrackDef): TrackPath {
     worldAt(s: number, lane: number) {
       const p = path.sample(s);
       const side = path.sideVector(p.yaw);
-      const off = lane * (def.width / 2 - 1.5);
-      return { x: p.x + side.x * off, y: p.y, z: p.z + side.z * off, yaw: p.yaw };
+      const off = lane * halfW;
+      const cb = Math.cos(p.bank);
+      const sb = Math.sin(p.bank);
+      return {
+        x: p.x + side.x * off * cb,
+        y: p.y - off * sb,
+        z: p.z + side.z * off * cb,
+        yaw: p.yaw,
+        bank: p.bank,
+      };
+    },
+    frameAt(s: number, lane: number) {
+      const p = path.sample(s);
+      const a = path.worldAt(s - 1.5, lane);
+      const b = path.worldAt(s + 1.5, lane);
+      let fx = b.x - a.x;
+      let fy = b.y - a.y;
+      let fz = b.z - a.z;
+      let fl = Math.hypot(fx, fy, fz) || 1;
+      fx /= fl;
+      fy /= fl;
+      fz /= fl;
+
+      // Right vector perpendicular to the tangent, before banking.
+      const side = path.sideVector(p.yaw);
+      const sx = side.x;
+      const sz = side.z;
+      // up = right x forward  (right-handed, y up)
+      let ux = 0 * fz - sz * fy;
+      let uy = sz * fx - sx * fz;
+      let uz = sx * fy - 0 * fx;
+      const ul = Math.hypot(ux, uy, uz) || 1;
+      ux /= ul;
+      uy /= ul;
+      uz /= ul;
+
+      // Rotate right/up about the tangent by the road's bank angle.
+      const ang = p.bank;
+      const c = Math.cos(ang);
+      const sn = Math.sin(ang);
+      // Rodrigues:  v' = v*cos + (axis × v)*sin + axis*(axis·v)*(1-cos)
+      const rot = (vx: number, vy: number, vz: number) => {
+        const dot = fx * vx + fy * vy + fz * vz;
+        const cx = fy * vz - fz * vy;
+        const cy = fz * vx - fx * vz;
+        const cz = fx * vy - fy * vx;
+        return {
+          x: vx * c + cx * sn + fx * dot * (1 - c),
+          y: vy * c + cy * sn + fy * dot * (1 - c),
+          z: vz * c + cz * sn + fz * dot * (1 - c),
+        };
+      };
+      const up = rot(ux, uy, uz);
+      const right = rot(sx, 0, sz);
+      const w = path.worldAt(s, lane);
+      return {
+        x: w.x,
+        y: w.y,
+        z: w.z,
+        yaw: p.yaw,
+        fx,
+        fy,
+        fz,
+        rx: right.x,
+        ry: right.y,
+        rz: right.z,
+        ux: up.x,
+        uy: up.y,
+        uz: up.z,
+      };
     },
   };
   cache.set(def.id, path);

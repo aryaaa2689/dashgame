@@ -68,14 +68,33 @@ every client, which keeps all players deterministically in sync.
 
 | Action | Keyboard | Touch |
 |---|---|---|
-| Steer | `←` `→` / `A` `D` | ◀ ▶ buttons or drag anywhere |
+| Steer | `←` `→` / `A` `D` | analog steering pad (drag anywhere on it) |
 | Jump | `Space` / `W` / `↑` | **JUMP** button |
 | Turbo | `Shift` / `S` / `↓` | ⚡ button |
 
-Touch controls are auto-detected (`pointer: coarse`); desktop shows a minimal key legend with a live
-turbo-readiness indicator instead of on-screen buttons.
+Touch controls are auto-detected (`pointer: coarse` or a viewport under 820 px); desktop shows a minimal
+key legend with a live turbo-readiness indicator instead of on-screen buttons. The HUD respects
+`env(safe-area-inset-*)`, so notches and home indicators never cover the controls.
+
+> Running on a phone: turn the device **sideways** for the widest view — the chase camera pulls back
+> and lifts automatically in portrait so the road ahead stays visible either way.
 
 ---
+
+## 🖥️ Rendering & performance notes
+
+- **One road mesh, correctly banked.** The ribbon is generated from the smoothed track spline with a
+  per-vertex colour band per marking (asphalt, kerbs, centre line, lane lines), so the surface never
+  clips or z-fights.
+- **Smooth curvature.** Segment curvature and slope are box-blurred into a continuous racing line and
+  the road banks into fast corners; cars, camera and props all share the same frame math.
+- **Chase camera on a boom** that samples the circuit behind the car and stays over the tarmac, so
+  nothing ever occludes the view (adaptive: pulled back and raised in portrait).
+- **Quality scaling.** Antialiasing, shadows and `UnrealBloomPass` are skipped on coarse-pointer
+  devices. The engine also samples frame time and first drops the pixel ratio, then disables shadows
+  and post-processing if the device cannot hold ~34 fps. Force the cheap path with `?bloom=0`.
+- **Instanced scenery** (trees, canopy) keeps the draw-call count low, and HUD state is pushed to React
+  at ~20 Hz rather than every animation frame.
 
 ## 🌐 How the multiplayer works (real, not faked)
 
